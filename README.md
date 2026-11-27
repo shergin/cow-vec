@@ -9,11 +9,11 @@ pointers — never the elements themselves.
 
 You get three types. Two of them, `CowVec` and `PagedVec`, are growable,
 mutable vectors that behave the same from the outside and disagree about
-what happens the first time a clone writes. The third, `FragmentedVec`, is
+what happens the first time a clone writes. The third, `PieceVec`, is
 a fixed-length, immutable vector whose only write is "give me a copy with
 these indexes replaced":
 
-| | `CowVec<T>` | `PagedVec<T>` | `FragmentedVec<T, GROUP>` |
+| | `CowVec<T>` | `PagedVec<T>` | `PieceVec<T, GROUP>` |
 |---|---|---|---|
 | Layout | one flat pointer array | pointer pages behind a small root table | one flat pointer array over shared contiguous slices |
 | Values live in | bump arenas | bump arenas | the allocation they were built in, or one of their own once replaced |
@@ -23,7 +23,7 @@ these indexes replaced":
 | Indexed access | 1 pointer hop | 2 pointer hops (root stays in cache) | 1 pointer hop |
 | `pop` / `truncate` after clone | copies the kept prefix (`clear`: nothing) | copies nothing | fixed length |
 | Replaced values freed | at the next compaction | at the next compaction | when the last vector that can see them is dropped |
-| Extras | `sort`/`dedup`/`binary_search`, `append`, `split_off`, `splice`, `as_slice` | `sort`, `append` (shares whole pages), `insert`/`remove`/`splice`, `swap` | `slices`, `with_appended`/`with_replaced_part`, rejoining fragments |
+| Extras | `sort`/`dedup`/`binary_search`, `append`, `split_off`, `splice`, `as_slice` | `sort`, `append` (shares whole pages), `insert`/`remove`/`splice`, `swap` | `pieces`, `with_appended`/`with_replaced_part`, rejoining pieces |
 
 **CowVec** is the one you want when clones rarely write — or they rewrite
 everything at once — and most of the time you are just reading. **PagedVec**
@@ -32,14 +32,14 @@ Version chains, undo history, branch-and-discard search. Code that does
 not want to decide can be generic over the **`CowVector`** trait, which
 names the API the two have in common.
 
-**FragmentedVec** is for data that is built once and then only ever
+**PieceVec** is for data that is built once and then only ever
 re-derived: every version replaces a small part, most of it almost never
 changes, and old versions are dropped as new ones arrive. Values that do
 not change stay contiguous in the allocation they were built in, so scans
 read plain slices, and replaced values are freed by reference counting, so
 a long-running chain with a sliding window of live versions needs no
 arena and no compaction. It does not implement `CowVector`; see
-[FragmentedVec](#fragmentedvec) below.
+[PieceVec](#piecevec) below.
 
 ## Quick start
 
@@ -123,7 +123,7 @@ You clone a lot and mutate a little. Here is the honest lineup:
 | `imbl::Vector<T>` | O(1) | O(k log n) node copies | ~5 hops at 4M | automatic | yes |
 | `CowVec<T>` | O(1) | n pointer memcpy, once | 1 hop | via compaction | no |
 | `PagedVec<T>` | O(1) | root + touched pages | 2 hops | via compaction | no |
-| `FragmentedVec<T>` | O(1) | n / `GROUP` pointer memcpy + k values | 1 hop | per allocation | no |
+| `PieceVec<T>` | O(1) | n / `GROUP` pointer memcpy + k values | 1 hop | per allocation | no |
 
 - If `T` is cheap to clone — numbers, small structs — use **`Arc<Vec<T>>`**
   and stop reading. Element clones are the cost this crate exists to avoid,
@@ -139,7 +139,7 @@ You clone a lot and mutate a little. Here is the honest lineup:
   pick **`CowVec`** or **`PagedVec`**. If the vector never changes length,
   every write is "a copy with these indexes replaced", and you want
   replaced values freed as old versions go away rather than kept until a
-  compaction, pick **`FragmentedVec`**. Each of its copies still pays for
+  compaction, pick **`PieceVec`**. Each of its copies still pays for
   the whole pointer list, so for many small edits to a very large vector
   `PagedVec` copies less.
 
@@ -171,16 +171,18 @@ never fight over the same arena. Values never move, so the raw pointers in
 the structure stay valid as long as any descendant is still holding the
 chain.
 
-## FragmentedVec
+## PieceVec
 
-`FragmentedVec<T, const GROUP: usize = 1>` is built from all of its values
-at once and never changes afterwards. There is no `set`, `push` or
+`PieceVec<T, const GROUP: usize = 1>` is a piece table: immutable
+buffers plus a list of pieces that view them, which is where the name
+comes from. It is built from all of its values at once and never changes
+afterwards. There is no `set`, `push` or
 `make_mut`. The only way to "write" is `with_replaced`, which returns a
 copy with some elements replaced and shares every untouched element with
 the original:
 
 ```text
-built:        [ a b c d e f g h ]                    one fragment
+built:        [ a b c d e f g h ]                    one piece
 replace d:    [ a b c ] [ D ] [ e f g h ]            views + one new value
 replace g:    [ a b c ] [ D ] [ e f ] [ G ] [ h ]
 ```
@@ -189,12 +191,12 @@ Values are stored inline in shared `Arc<[T]>` slices, not in arenas. The
 pieces left and right of a replaced element are *views* into the
 allocation they already lived in, so no other value is copied, moved or
 touched, and values that do not change stay contiguous in memory. Each
-replaced element becomes a fragment of its own.
+replaced element becomes a piece of its own.
 
 ```rust
-use cow_vec::FragmentedVec;
+use cow_vec::PieceVec;
 
-let base: FragmentedVec<String> =
+let base: PieceVec<String> =
     ["a", "b", "c", "d"].into_iter().map(String::from).collect();
 let next = base.with_replaced([(2, String::from("C"))]);
 
@@ -207,14 +209,14 @@ assert!(std::ptr::eq(&base[0], &next[0]));
 assert!(std::ptr::eq(&base[3], &next[3]));
 
 // [a b] [C] [d]
-assert_eq!(base.fragment_count(), 1);
-assert_eq!(next.fragment_count(), 3);
+assert_eq!(base.piece_count(), 1);
+assert_eq!(next.piece_count(), 3);
 ```
 
 Updates may come in any order; an index that is out of bounds or appears
 twice in one call panics. `clone()` is O(1). A copy that replaces elements
 copies the pointer list (8 bytes per element, divided by `GROUP`),
-rebuilds the fragment list of the parts it touches, and allocates the
+rebuilds the piece list of the parts it touches, and allocates the
 replaced values. Beyond that pointer copy, it does not depend on how many
 elements are *not* replaced.
 
@@ -223,15 +225,15 @@ elements are *not* replaced.
 Every vector carries one raw pointer per element (per group, see below),
 so an indexed read is one load from that list and one dereference, with no
 search and no data-dependent branch. `get` and `[i]` add only the bounds
-check; `get_unchecked` has no branch at all. `iter` walks the fragments as
-slices, and `slices` hands them to you directly — the fastest way to read
+check; `get_unchecked` has no branch at all. `iter` walks the pieces as
+slices, and `pieces` hands them to you directly — the fastest way to read
 everything, since elements that were never replaced come back as long
 slices of one allocation:
 
 ```rust
-use cow_vec::FragmentedVec;
+use cow_vec::PieceVec;
 
-let base: FragmentedVec<u32> = (0..8).collect();
+let base: PieceVec<u32> = (0..8).collect();
 let next = base.with_replaced([(3, 30), (6, 60)]);
 
 assert_eq!(next.get(3), Some(&30));
@@ -240,7 +242,7 @@ assert_eq!(next.get(8), None);
 assert_eq!(unsafe { *next.get_unchecked(5) }, 5);
 assert_eq!(next.iter().sum::<u32>(), 0 + 1 + 2 + 30 + 4 + 5 + 60 + 7);
 
-let slices: Vec<&[u32]> = next.slices().collect();
+let slices: Vec<&[u32]> = next.pieces().collect();
 assert_eq!(slices, [&[0, 1, 2][..], &[30], &[4, 5], &[60], &[7]]);
 ```
 
@@ -248,40 +250,41 @@ assert_eq!(slices, [&[0, 1, 2][..], &[30], &[4, 5], &[60], &[7]]);
 
 `GROUP` trades the size of the pointer list against copying. With the
 default of 1 there is a pointer per element and a replaced element becomes
-a fragment of its own. With `GROUP = n` there is one pointer per `n`
+a piece of its own. With `GROUP = n` there is one pointer per `n`
 consecutive elements, so the list (and its copy on every write) is `n`
 times smaller, but replacing an element clones the other elements of its
-group into the new fragment. Reads stay one load and one dereference.
+group into the new piece. Reads stay one load and one dereference.
 Powers of two keep the index arithmetic to a shift and a mask.
 
-### Rejoining fragments
+### Rejoining pieces
 
-Every copy cuts fragments, so a vector that is copied again and again
+Every copy cuts pieces, so a vector that is copied again and again
 turns into many small ones. `with_replaced_and_rejoined` does what
-`with_replaced` does and additionally joins neighbouring fragments back
+`with_replaced` does and additionally joins neighbouring pieces back
 into one new allocation, which restores contiguous memory at the price of
 cloning those values. A `Rejoin` says when:
 
-- Only *settled* fragments are joined: fragments whose values were not
+- Only *settled* pieces are joined: pieces whose values were not
   replaced for the last `min_age` copies. Elements that keep changing are
   left alone, because the next copy would cut them out again.
-- `max_window` caps the elements in one joined fragment, and `budget` caps
+- `max_window` caps the elements in one joined piece, and `budget` caps
   the elements a single copy clones to join; work that does not fit is
   picked up by the next copy, from where this one stopped.
 - `sparsity` decides what is worth it: a join must remove at least one
-  fragment for every `sparsity` elements it clones. A larger value joins
+  piece for every `sparsity` elements it clones. A larger value joins
   more eagerly.
 
 `Rejoin::default()` is `min_age: 64, max_window: 4096, budget: 4096,
-sparsity: 32`. Joining only looks at the parts a copy replaces elements
-in. Use it for the copies that live on; a copy that is about to be thrown
+sparsity: 32`. Age is counted per part, in copies that replaced an
+element of that part, and joining only looks at the parts a copy replaces
+elements in; a copy that replaces nothing joins nothing. Use it for the copies that live on; a copy that is about to be thrown
 away gains nothing from the extra work.
 
 ```rust
-use cow_vec::{FragmentedVec, Rejoin};
+use cow_vec::{PieceVec, Rejoin};
 
 let rejoin = Rejoin { min_age: 4, ..Rejoin::default() };
-let mut plain: FragmentedVec<u64> = (0..1_000).collect();
+let mut plain: PieceVec<u64> = (0..1_000).collect();
 let mut rejoined = plain.clone();
 for generation in 1..200u64 {
     let index = (generation as usize * 37) % 1_000;
@@ -290,7 +293,7 @@ for generation in 1..200u64 {
 }
 
 assert_eq!(plain, rejoined); // same values, different layout
-assert!(rejoined.fragment_count() < plain.fragment_count());
+assert!(rejoined.piece_count() < plain.piece_count());
 ```
 
 ### Parts
@@ -298,15 +301,15 @@ assert!(rejoined.fragment_count() < plain.fragment_count());
 Several vectors can sit behind one index space. `with_appended` places the
 parts of another vector after this one's elements, and
 `with_replaced_part` swaps one part for a newer version of the vector
-that was appended there. Both share the fragments of their inputs: only
+that was appended there. Both share the pieces of their inputs: only
 pointers are copied.
 
 ```rust
-use cow_vec::FragmentedVec;
+use cow_vec::PieceVec;
 
-let left: FragmentedVec<u32> = vec![1, 2, 3].into();
-let right: FragmentedVec<u32> = vec![4, 5].into();
-let both = FragmentedVec::new().with_appended(&left).with_appended(&right);
+let left: PieceVec<u32> = vec![1, 2, 3].into();
+let right: PieceVec<u32> = vec![4, 5].into();
+let both = PieceVec::new().with_appended(&left).with_appended(&right);
 assert_eq!(both.part_count(), 2);
 assert_eq!(both.part_range(1), 3..5);
 
@@ -325,12 +328,13 @@ part of the same length.
 ### Memory
 
 Memory is released allocation by allocation, with no arena and nothing to
-compact: an allocation is freed as soon as no fragment of any live vector
-points into it. A replaced value that had a fragment of its own therefore
+compact: an allocation is freed as soon as no piece of any live vector
+points into it. A replaced value that had a piece of its own therefore
 dies with the last vector that can see it, which is what keeps a sliding
 window of live versions bounded. A replaced value that sits inside a
-larger allocation, such as the one the vector was built in, stays there
-until its neighbours are replaced or rejoined as well.
+larger allocation, such as the one the vector was built in or one made
+by a join, stays there until the neighbours that keep that allocation
+alive are replaced or rejoined as well.
 
 ## Performance characteristics
 
@@ -347,16 +351,16 @@ until its neighbours are replaced or rejoined as well.
 | `append()` | O(m) pointer copies | O(m) pointer copies; O(m / PAGE_SIZE) if page-aligned |
 | bulk build (`from`/`collect`) | one allocation batch, values contiguous | same |
 
-`FragmentedVec` has a different API, so it gets its own table. n is the
+`PieceVec` has a different API, so it gets its own table. n is the
 length, k the number of replaced elements:
 
-| Operation | `FragmentedVec<T, GROUP>` |
+| Operation | `PieceVec<T, GROUP>` |
 |---|---|
 | `clone()` | O(1) |
 | `get()` / `[i]` | O(1), 1 hop, bounds check only |
 | `get_unchecked()` | O(1), 1 hop, no branch |
-| `iter()` / `slices()` | walks the fragments as plain slices |
-| `with_replaced(k)` | O(k log k) sort + O(n / `GROUP`) pointer memcpy + fragment lists of the touched parts + k new values (with `GROUP > 1`, the rest of each touched group is cloned) |
+| `iter()` / `pieces()` | walks the pieces as plain slices |
+| `with_replaced(k)` | O(k log k) sort + O(n / `GROUP`) pointer memcpy + piece lists of the touched parts + k new values (with `GROUP > 1`, the rest of each touched group is cloned) |
 | `with_replaced_and_rejoined(k)` | as `with_replaced`, plus at most `budget` element clones |
 | `with_appended()` / `with_replaced_part()` | O(n / `GROUP`) pointer copies, no element touched |
 | bulk build (`from`/`collect`) | one allocation, values contiguous |
@@ -382,7 +386,7 @@ version around.
 
 ¹ measured as `Vec<Arc<T>>` (the read path is identical).
 
-`FragmentedVec` is not in the benchmark yet.
+`PieceVec` is not in the benchmark yet.
 
 What the numbers actually mean:
 
@@ -422,7 +426,7 @@ are the point.
 
 ## Memory model and compaction
 
-This section is about `CowVec` and `PagedVec`. `FragmentedVec` has no
+This section is about `CowVec` and `PagedVec`. `PieceVec` has no
 arenas and needs no compaction; see [its memory model](#memory).
 
 Storage is append-only while anything else can see it. `set`, `pop`,
@@ -486,7 +490,7 @@ thousands of generations deep unwinds without blowing the stack.
 - **Small cheap elements** do not belong here. The pointer hop and
   per-element allocation are pure overhead — use `Vec` or `Arc<Vec<T>>`.
 
-### `FragmentedVec`
+### `PieceVec`
 
 - **Fixed length, no mutable API.** There is no `push`, `pop`, `insert`,
   `remove`, `set` or `make_mut`; every write is a new vector from
@@ -522,7 +526,7 @@ anything else can see it, so verification is part of the product:
   hammered.
 - Page-granularity tests check *which* pages diverge on a mutation, not
   just that the values come out right.
-- `FragmentedVec` has its own suite: every read path is checked against a
+- `PieceVec` has its own suite: every read path is checked against a
   plain `Vec` model, at several `GROUP` sizes, with and without
   rejoining, plus a randomized model test that derives thousands of
   versions (replacements, rejoins, swapped parts, short-lived forks) with

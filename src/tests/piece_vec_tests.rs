@@ -4,23 +4,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::{FragmentedVec, FragmentedVecIter, Rejoin};
+use crate::{PieceVec, PieceVecIter, Rejoin};
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// The lengths of the fragments, in index order.
-fn layout<T, const G: usize>(v: &FragmentedVec<T, G>) -> Vec<usize> {
-    v.slices().map(<[T]>::len).collect()
+/// The lengths of the pieces, in index order.
+fn layout<T, const G: usize>(v: &PieceVec<T, G>) -> Vec<usize> {
+    v.pieces().map(<[T]>::len).collect()
 }
 
-/// The fragment lengths of part `part` only.
-fn part_layout<T, const G: usize>(v: &FragmentedVec<T, G>, part: usize) -> Vec<usize> {
+/// The piece lengths of part `part` only.
+fn part_layout<T, const G: usize>(v: &PieceVec<T, G>, part: usize) -> Vec<usize> {
     let range = v.part_range(part);
     let mut position = 0;
     let mut lengths = Vec::new();
-    for slice in v.slices() {
+    for slice in v.pieces() {
         if position >= range.start && position < range.end {
             lengths.push(slice.len());
         }
@@ -29,7 +29,7 @@ fn part_layout<T, const G: usize>(v: &FragmentedVec<T, G>, part: usize) -> Vec<u
     lengths
 }
 
-fn numbers<const G: usize>(len: usize) -> FragmentedVec<u64, G> {
+fn numbers<const G: usize>(len: usize) -> PieceVec<u64, G> {
     (0..len as u64).collect()
 }
 
@@ -145,12 +145,12 @@ impl std::fmt::Debug for Tracked {
     }
 }
 
-fn tracked<const G: usize>(registry: &Arc<Registry>, len: usize) -> FragmentedVec<Tracked, G> {
+fn tracked<const G: usize>(registry: &Arc<Registry>, len: usize) -> PieceVec<Tracked, G> {
     (0..len as u64).map(|value| registry.make(value)).collect()
 }
 
 /// Checks every read path of `v` against `model`.
-fn check<const G: usize>(v: &FragmentedVec<String, G>, model: &[String]) {
+fn check<const G: usize>(v: &PieceVec<String, G>, model: &[String]) {
     assert_eq!(v.len(), model.len());
     assert_eq!(v.is_empty(), model.is_empty());
     for (index, expected) in model.iter().enumerate() {
@@ -179,8 +179,8 @@ fn check<const G: usize>(v: &FragmentedVec<String, G>, model: &[String]) {
     });
     assert_eq!(visited, model.len());
 
-    let slices: Vec<&[String]> = v.slices().collect();
-    assert_eq!(slices.len(), v.fragment_count());
+    let slices: Vec<&[String]> = v.pieces().collect();
+    assert_eq!(slices.len(), v.piece_count());
     assert!(slices.iter().all(|slice| !slice.is_empty()));
     assert_eq!(slices.concat(), model);
     assert_eq!(v.to_vec(), model);
@@ -193,7 +193,7 @@ fn check<const G: usize>(v: &FragmentedVec<String, G>, model: &[String]) {
     }
     assert_eq!(next, v.len());
 
-    assert_eq!(v, &FragmentedVec::from(model.to_vec()));
+    assert_eq!(v, &PieceVec::from(model.to_vec()));
 }
 
 // ---------------------------------------------------------------------------
@@ -202,41 +202,41 @@ fn check<const G: usize>(v: &FragmentedVec<String, G>, model: &[String]) {
 
 #[test]
 fn new_is_empty_with_no_parts() {
-    let v: FragmentedVec<u64> = FragmentedVec::new();
+    let v: PieceVec<u64> = PieceVec::new();
     assert!(v.is_empty());
     assert_eq!(v.len(), 0);
     assert_eq!(v.part_count(), 0);
-    assert_eq!(v.fragment_count(), 0);
+    assert_eq!(v.piece_count(), 0);
     assert_eq!(v.get(0), None);
     assert_eq!(v.iter().next(), None);
-    assert_eq!(v.slices().count(), 0);
+    assert_eq!(v.pieces().count(), 0);
     assert!(v.to_vec().is_empty());
 
-    let default: FragmentedVec<u64, 4> = FragmentedVec::default();
+    let default: PieceVec<u64, 4> = PieceVec::default();
     assert_eq!(default.part_count(), 0);
     assert!(default.is_empty());
 }
 
 #[test]
 fn from_empty_vec_is_one_empty_part() {
-    let v: FragmentedVec<u64> = FragmentedVec::from(Vec::new());
+    let v: PieceVec<u64> = PieceVec::from(Vec::new());
     assert_eq!(v.len(), 0);
     assert_eq!(v.part_count(), 1);
     assert_eq!(v.part_range(0), 0..0);
-    assert_eq!(v.fragment_count(), 0);
+    assert_eq!(v.piece_count(), 0);
     assert_eq!(v.iter().count(), 0);
     // Equal to `new()`: parts do not matter for equality.
-    assert_eq!(v, FragmentedVec::new());
+    assert_eq!(v, PieceVec::new());
 }
 
 #[test]
-fn built_vector_is_one_contiguous_fragment() {
-    let v: FragmentedVec<u64> = FragmentedVec::from((0..10).collect::<Vec<_>>());
+fn built_vector_is_one_contiguous_piece() {
+    let v: PieceVec<u64> = PieceVec::from((0..10).collect::<Vec<_>>());
     assert_eq!(v.len(), 10);
-    assert_eq!(v.fragment_count(), 1);
+    assert_eq!(v.piece_count(), 1);
     assert_eq!(v.part_count(), 1);
     assert_eq!(v.part_range(0), 0..10);
-    let slice = v.slices().next().unwrap();
+    let slice = v.pieces().next().unwrap();
     for i in 0..10 {
         assert!(ptr::eq(&slice[i], &v[i]));
     }
@@ -256,7 +256,7 @@ fn reads_agree_for_several_groups() {
             assert_eq!(v.get(len), None);
             assert_eq!(v.get(usize::MAX), None);
             assert_eq!(v.to_vec(), (0..len as u64).collect::<Vec<_>>());
-            assert_eq!(v.fragment_count(), usize::from(len > 0));
+            assert_eq!(v.piece_count(), usize::from(len > 0));
         }
     }
     run::<1>();
@@ -267,7 +267,7 @@ fn reads_agree_for_several_groups() {
 
 #[test]
 fn from_iterator_and_into_iterator_for_reference() {
-    let v: FragmentedVec<String, 3> = ["a", "b", "c", "d"].into_iter().map(String::from).collect();
+    let v: PieceVec<String, 3> = ["a", "b", "c", "d"].into_iter().map(String::from).collect();
     let mut seen = Vec::new();
     for value in &v {
         seen.push(value.as_str());
@@ -277,17 +277,17 @@ fn from_iterator_and_into_iterator_for_reference() {
 
 #[test]
 fn debug_prints_like_a_list() {
-    let v: FragmentedVec<u64> = numbers(4).with_replaced([(1, 9)]);
+    let v: PieceVec<u64> = numbers(4).with_replaced([(1, 9)]);
     assert_eq!(format!("{v:?}"), "[0, 9, 2, 3]");
-    let empty: FragmentedVec<u64> = FragmentedVec::new();
+    let empty: PieceVec<u64> = PieceVec::new();
     assert_eq!(format!("{empty:?}"), "[]");
 }
 
 #[test]
 fn equality_ignores_fragmentation_and_parts() {
-    let a: FragmentedVec<u64> = numbers(10);
+    let a: PieceVec<u64> = numbers(10);
     let b = a.with_replaced([(3, 3), (7, 7)]);
-    assert_ne!(a.fragment_count(), b.fragment_count());
+    assert_ne!(a.piece_count(), b.piece_count());
     assert_eq!(a, b);
     let d = a.with_replaced([(9, 100)]);
     assert_ne!(a, d);
@@ -296,7 +296,7 @@ fn equality_ignores_fragmentation_and_parts() {
     assert_eq!(parts.part_count(), 2);
     assert_eq!(a, parts);
 
-    let c: FragmentedVec<u64, 4> = numbers(10);
+    let c: PieceVec<u64, 4> = numbers(10);
     let e = c.with_replaced([(5, 5)]);
     assert_eq!(c, e);
     assert_ne!(c, c.with_replaced([(9, 0)]));
@@ -305,7 +305,7 @@ fn equality_ignores_fragmentation_and_parts() {
 
 #[test]
 fn clone_shares_everything() {
-    let a: FragmentedVec<String> = (0..8).map(|i| i.to_string()).collect();
+    let a: PieceVec<String> = (0..8).map(|i| i.to_string()).collect();
     let b = a.clone();
     for i in 0..8 {
         assert!(ptr::eq(&a[i], &b[i]));
@@ -316,7 +316,7 @@ fn clone_shares_everything() {
 #[test]
 fn zero_sized_elements() {
     fn run<const G: usize>() {
-        let v: FragmentedVec<(), G> = vec![(); 7].into();
+        let v: PieceVec<(), G> = vec![(); 7].into();
         let w = v.with_replaced([(3, ())]);
         assert_eq!(w.len(), 7);
         assert_eq!(w.iter().count(), 7);
@@ -329,12 +329,12 @@ fn zero_sized_elements() {
 }
 
 // ---------------------------------------------------------------------------
-// Copies: values, sharing and fragment structure
+// Copies: values, sharing and piece structure
 // ---------------------------------------------------------------------------
 
 #[test]
-fn doc_diagram_fragment_counts() {
-    let built: FragmentedVec<char> = "abcdefgh".chars().collect();
+fn doc_diagram_piece_counts() {
+    let built: PieceVec<char> = "abcdefgh".chars().collect();
     assert_eq!(layout(&built), [8]);
     let d = built.with_replaced([(3, 'D')]);
     assert_eq!(layout(&d), [3, 1, 4]);
@@ -346,7 +346,7 @@ fn doc_diagram_fragment_counts() {
 }
 
 #[test]
-fn adjacent_replacements_are_separate_fragments() {
+fn adjacent_replacements_are_separate_pieces() {
     let v = numbers::<1>(8).with_replaced([(4, 40), (3, 30)]);
     assert_eq!(layout(&v), [3, 1, 1, 3]);
     let ends = numbers::<1>(4).with_replaced([(0, 10), (3, 13)]);
@@ -357,7 +357,7 @@ fn adjacent_replacements_are_separate_fragments() {
 }
 
 #[test]
-fn replacing_a_single_element_fragment_keeps_the_count() {
+fn replacing_a_single_element_piece_keeps_the_count() {
     let v1 = numbers::<1>(8).with_replaced([(3, 30)]);
     let v2 = v1.with_replaced([(3, 31)]);
     assert_eq!(layout(&v2), [3, 1, 4]);
@@ -388,7 +388,7 @@ fn updates_may_come_in_any_order() {
     assert_eq!(a.to_vec(), [0, 1, 20, 3, 4, 50, 6, 7, 8, 90]);
 }
 
-/// Checks values, address sharing and the fragment layout of one copy of a
+/// Checks values, address sharing and the piece layout of one copy of a
 /// freshly built vector.
 fn check_single_copy<const G: usize>(len: usize, indexes: &[usize]) {
     let base = numbers::<G>(len);
@@ -410,7 +410,7 @@ fn check_single_copy<const G: usize>(len: usize, indexes: &[usize]) {
         );
     }
 
-    // Untouched groups stay one run; each touched group is its own fragment.
+    // Untouched groups stay one run; each touched group is its own piece.
     let mut expected = Vec::new();
     let mut in_run = false;
     for group in 0..len.div_ceil(G) {
@@ -426,7 +426,7 @@ fn check_single_copy<const G: usize>(len: usize, indexes: &[usize]) {
         }
     }
     assert_eq!(layout(&next), expected, "G={G} len={len} {indexes:?}");
-    assert_eq!(next.fragment_count(), expected.len());
+    assert_eq!(next.piece_count(), expected.len());
 
     // A copy of the copy keeps sharing what it does not touch.
     if len > 0 {
@@ -490,11 +490,11 @@ fn group_3_exact_layouts() {
     // Groups: [0..3] [3..6] [6..9] [9]
     let base = numbers::<3>(10);
     assert_eq!(layout(&base.with_replaced([(4, 0)])), [3, 3, 4]);
-    // Two updates in one group make one fragment.
+    // Two updates in one group make one piece.
     let same_group = base.with_replaced([(4, 40), (5, 50), (3, 30)]);
     assert_eq!(layout(&same_group), [3, 3, 4]);
     assert_eq!(same_group.to_vec(), [0, 1, 2, 30, 40, 50, 6, 7, 8, 9]);
-    // Updates in different groups of the same old fragment.
+    // Updates in different groups of the same old piece.
     assert_eq!(layout(&base.with_replaced([(4, 0), (7, 0)])), [3, 3, 3, 1]);
     assert_eq!(layout(&base.with_replaced([(1, 0), (7, 0)])), [3, 3, 3, 1]);
     // The short last group.
@@ -518,7 +518,7 @@ fn group_larger_than_length_clones_everything_in_the_group() {
 
 #[test]
 fn group_cut_after_earlier_cuts() {
-    // A fragment that was already cut is cut again in another group.
+    // A piece that was already cut is cut again in another group.
     let v1 = numbers::<2>(12).with_replaced([(5, 50)]);
     assert_eq!(layout(&v1), [4, 2, 6]);
     let v2 = v1.with_replaced([(9, 90), (0, 0)]);
@@ -534,8 +534,7 @@ fn group_cut_after_earlier_cuts() {
 
 #[test]
 fn every_earlier_version_keeps_its_values() {
-    let mut versions: Vec<FragmentedVec<String, 3>> =
-        vec![(0..20).map(|i| i.to_string()).collect()];
+    let mut versions: Vec<PieceVec<String, 3>> = vec![(0..20).map(|i| i.to_string()).collect()];
     let mut models: Vec<Vec<String>> = vec![(0..20).map(|i| i.to_string()).collect()];
     for step in 0..20 {
         let index = (step * 7) % 20;
@@ -585,7 +584,7 @@ fn with_replaced_out_of_bounds_in_a_group_panics() {
 #[test]
 #[should_panic(expected = "index out of bounds")]
 fn with_replaced_on_new_panics() {
-    FragmentedVec::<u64>::new().with_replaced([(0, 0)]);
+    PieceVec::<u64>::new().with_replaced([(0, 0)]);
 }
 
 #[test]
@@ -637,8 +636,8 @@ fn replace_part_with_several_parts_panics() {
 #[test]
 #[should_panic(expected = "must be one part")]
 fn replace_part_with_no_parts_panics() {
-    let v: FragmentedVec<u64> = FragmentedVec::from(Vec::new());
-    v.with_replaced_part(0, &FragmentedVec::new());
+    let v: PieceVec<u64> = PieceVec::from(Vec::new());
+    v.with_replaced_part(0, &PieceVec::new());
 }
 
 #[test]
@@ -651,7 +650,7 @@ fn replace_part_with_bad_part_number_panics() {
 #[test]
 #[should_panic(expected = "index out of bounds")]
 fn part_range_with_bad_part_number_panics() {
-    FragmentedVec::<u64>::new().part_range(0);
+    PieceVec::<u64>::new().part_range(0);
 }
 
 #[test]
@@ -694,9 +693,9 @@ fn rejoin_sparsity_is_checked_even_for_an_empty_batch() {
 // Rejoin
 // ---------------------------------------------------------------------------
 
-/// Fragments `[0..10] [10] [11..20] [20] [21..64]`, born at part
+/// Pieces `[0..10] [10] [11..20] [20] [21..64]`, born at part
 /// generations 0, 1, 0, 2, 0.
-fn two_cuts() -> (FragmentedVec<u64>, FragmentedVec<u64>) {
+fn two_cuts() -> (PieceVec<u64>, PieceVec<u64>) {
     let v1 = numbers::<1>(64).with_replaced([(10, 100)]);
     let v2 = v1.with_replaced([(20, 200)]);
     assert_eq!(layout(&v2), [10, 1, 9, 1, 43]);
@@ -735,7 +734,7 @@ fn rejoin_joins_settled_neighbours() {
 }
 
 #[test]
-fn rejoin_skips_fragments_that_are_too_young() {
+fn rejoin_skips_pieces_that_are_too_young() {
     let (_, v2) = two_cuts();
     // With min_age 3, `[10]` (age 2) is not settled, so nothing has a
     // settled neighbour.
@@ -747,9 +746,9 @@ fn rejoin_skips_fragments_that_are_too_young() {
 }
 
 #[test]
-fn rejoin_requires_enough_fragments_per_cloned_element() {
+fn rejoin_requires_enough_pieces_per_cloned_element() {
     let (_, v2) = two_cuts();
-    // Joining `[0..10] [10] [11..20]` removes 2 fragments for 20 clones.
+    // Joining `[0..10] [10] [11..20]` removes 2 pieces for 20 clones.
     let sparse = v2.with_replaced_and_rejoined([(60, 600)], &rejoin(2, 64, 64, 9));
     assert_eq!(layout(&sparse), [10, 1, 9, 1, 39, 1, 3]);
     let exact = v2.with_replaced_and_rejoined([(60, 600)], &rejoin(2, 64, 64, 10));
@@ -766,7 +765,7 @@ fn rejoin_window_never_exceeds_max_window() {
     assert_eq!(layout(&v3), [11, 9, 1, 39, 1, 3]);
     let v3 = v2.with_replaced_and_rejoined([(60, 600)], &rejoin(2, 20, 64, 32));
     assert_eq!(layout(&v3), [20, 1, 39, 1, 3]);
-    // A window smaller than every settled fragment joins nothing.
+    // A window smaller than every settled piece joins nothing.
     let v3 = v2.with_replaced_and_rejoined([(60, 600)], &rejoin(2, 8, 64, 32));
     assert_eq!(layout(&v3), [10, 1, 9, 1, 39, 1, 3]);
 }
@@ -776,7 +775,7 @@ fn rejoin_never_joins_freshly_replaced_elements() {
     let v1 = numbers::<1>(32).with_replaced([(5, 50)]);
     let settings = rejoin(1, 1000, 1000, 1000);
     let v2 = v1.with_replaced_and_rejoined([(6, 60)], &settings);
-    // `[6]` is fresh: it separates the settled fragments around it.
+    // `[6]` is fresh: it separates the settled pieces around it.
     assert_eq!(layout(&v2), [6, 1, 25]);
     let v3 = v2.with_replaced_and_rejoined([(31, 310)], &settings);
     // Everything but the new `[31]` is settled now.
@@ -787,7 +786,7 @@ fn rejoin_never_joins_freshly_replaced_elements() {
 }
 
 #[test]
-fn rejoined_fragment_joins_again_with_newer_neighbours() {
+fn rejoined_piece_joins_again_with_newer_neighbours() {
     let settings = rejoin(1, 32, 64, 32);
     let v1 = numbers::<1>(40).with_replaced([(0, 0), (2, 2), (4, 4), (6, 6)]);
     let v2 = v1.with_replaced_and_rejoined([(10, 100)], &settings);
@@ -818,7 +817,7 @@ fn rejoin_respects_budget_and_continues_where_it_stopped() {
     // Singles at 0..63, then `[63..199]` (too long to join) and `[199]`.
     let evens: Vec<(usize, u64)> = (0..64).step_by(2).map(|i| (i, i as u64)).collect();
     let v1 = numbers::<1>(200).with_replaced(evens);
-    assert_eq!(v1.fragment_count(), 64);
+    assert_eq!(v1.piece_count(), 64);
     let tail = |ones: usize| {
         let mut tail = vec![1; ones];
         tail.extend([136, 1]);
@@ -866,7 +865,7 @@ fn rejoin_respects_budget_and_continues_where_it_stopped() {
     model[199] = 0;
     assert_eq!(stable.to_vec(), model);
     assert_eq!(v1[199], 199);
-    assert_eq!(v1.fragment_count(), 64);
+    assert_eq!(v1.piece_count(), 64);
 }
 
 #[test]
@@ -879,7 +878,7 @@ fn rejoin_clones_at_most_budget_elements_per_copy() {
         .map(|i| (i, registry.make(i as u64)))
         .collect();
     let mut v = base.with_replaced(singles);
-    let mut fragments = v.fragment_count();
+    let mut pieces = v.piece_count();
     let mut copies = 0;
     loop {
         let clones = registry.clones();
@@ -888,11 +887,11 @@ fn rejoin_clones_at_most_budget_elements_per_copy() {
         assert!(cloned <= settings.budget, "cloned {cloned}");
         // Everything but the long tail view `[255..299]` fits in a window.
         assert!(next
-            .slices()
+            .pieces()
             .all(|s| s.len() <= settings.max_window || s.len() == 44));
         copies += 1;
-        let done = next.fragment_count() == fragments;
-        fragments = next.fragment_count();
+        let done = next.piece_count() == pieces;
+        pieces = next.piece_count();
         v = next;
         if done {
             break;
@@ -913,19 +912,19 @@ fn rejoin_clones_at_most_budget_elements_per_copy() {
 fn rejoin_budget_covers_the_whole_copy_across_parts() {
     let registry = Arc::new(Registry::default());
     let settings = rejoin(1, 16, 16, 32);
-    let mut whole = FragmentedVec::<Tracked>::new();
+    let mut whole = PieceVec::<Tracked>::new();
     for _ in 0..3 {
         whole = whole.with_appended(&tracked::<1>(&registry, 64));
     }
-    // Fragment the first 32 elements of every part.
+    // Cut the first 32 elements of every part into pieces.
     let cuts: Vec<(usize, Tracked)> = (0..3)
         .flat_map(|part| (0..32).step_by(2).map(move |i| part * 64 + i))
         .map(|i| (i, registry.make(0)))
         .collect();
-    let fragmented = whole.with_replaced(cuts);
+    let cut_up = whole.with_replaced(cuts);
     let clones = registry.clones();
     // One copy that touches every part.
-    let _next = fragmented.with_replaced_and_rejoined(
+    let _next = cut_up.with_replaced_and_rejoined(
         [
             (63, registry.make(0)),
             (127, registry.make(0)),
@@ -940,8 +939,8 @@ fn rejoin_budget_covers_the_whole_copy_across_parts() {
         settings.budget
     );
 
-    // Repeated copies defragment every part, within budget each time.
-    let mut v = fragmented;
+    // Repeated copies rejoin every part, within budget each time.
+    let mut v = cut_up;
     let mut copies = 0;
     loop {
         let clones = registry.clones();
@@ -955,7 +954,7 @@ fn rejoin_budget_covers_the_whole_copy_across_parts() {
         );
         assert!(registry.clones() - clones <= settings.budget);
         copies += 1;
-        let done = next.fragment_count() == v.fragment_count();
+        let done = next.piece_count() == v.piece_count();
         v = next;
         if done {
             break;
@@ -976,7 +975,7 @@ fn later_part_continues_from_its_unpaid_window() {
     let settings = rejoin(1, 8, 16, 32);
     let whole = numbers::<1>(64).with_appended(&(64..128).collect());
     let mut model: Vec<u64> = (0..128).collect();
-    let mut apply = |v: &FragmentedVec<u64>, indexes: &[usize], join: bool| {
+    let mut apply = |v: &PieceVec<u64>, indexes: &[usize], join: bool| {
         let updates: Vec<(usize, u64)> = indexes.iter().map(|&i| (i, 1000 + i as u64)).collect();
         for &(i, value) in &updates {
             model[i] = value;
@@ -1042,13 +1041,13 @@ fn later_part_continues_from_its_unpaid_window() {
 }
 
 /// A freshly built `0..len` with each index of `singles` replaced, so that
-/// every single is a fragment of its own, born one copy ago.
-fn with_singles(len: usize, singles: &[usize]) -> FragmentedVec<u64> {
+/// every single is a piece of its own, born one copy ago.
+fn with_singles(len: usize, singles: &[usize]) -> PieceVec<u64> {
     numbers(len).with_replaced(singles.iter().map(|&i| (i, 1000 + i as u64)))
 }
 
 #[test]
-fn large_fragments_do_not_open_or_close_a_join() {
+fn large_pieces_do_not_open_or_close_a_join() {
     let v1 = with_singles(63, &[30, 31, 62]);
     assert_eq!(layout(&v1), [30, 1, 1, 30, 1]);
     let v2 = v1.with_replaced_and_rejoined([(62, 0)], &rejoin(1, 32, 32, 4));
@@ -1063,10 +1062,10 @@ fn large_fragments_do_not_open_or_close_a_join() {
 }
 
 #[test]
-fn large_fragment_in_the_middle_is_swallowed() {
+fn large_piece_in_the_middle_is_swallowed() {
     let v1 = with_singles(13, &[0, 1, 2, 9, 10, 11, 12]);
     assert_eq!(layout(&v1), [1, 1, 1, 6, 1, 1, 1, 1]);
-    // 6 fragments removed for 12 clones passes `sparsity` 4.
+    // 6 pieces removed for 12 clones passes `sparsity` 4.
     let v2 = v1.with_replaced_and_rejoined([(12, 0)], &rejoin(1, 32, 32, 4));
     assert_eq!(layout(&v2), [12, 1]);
     for i in 0..12 {
@@ -1080,17 +1079,17 @@ fn tracked_with_singles(
     registry: &Arc<Registry>,
     len: usize,
     singles: &[usize],
-) -> FragmentedVec<Tracked> {
+) -> PieceVec<Tracked> {
     tracked::<1>(registry, len)
         .with_replaced(singles.iter().map(|&i| (i, registry.make(1000 + i as u64))))
 }
 
 #[test]
-fn too_sparse_window_joins_each_side_of_a_large_fragment_alone() {
+fn too_sparse_window_joins_each_side_of_a_large_piece_alone() {
     let registry = Arc::new(Registry::default());
     let v1 = tracked_with_singles(&registry, 25, &[0, 1, 22, 23, 24]);
     assert_eq!(layout(&v1), [1, 1, 20, 1, 1, 1]);
-    // As a whole, 4 fragments removed for 24 clones fails `sparsity` 4;
+    // As a whole, 4 pieces removed for 24 clones fails `sparsity` 4;
     // each side, 1 removed for 2 clones, passes.
     let clones = registry.clones();
     let v2 = v1.with_replaced_and_rejoined([(24, registry.make(0))], &rejoin(1, 32, 32, 4));
@@ -1122,7 +1121,7 @@ fn whole_window_join_is_preferred_when_it_passes() {
     let v2 = v1.with_replaced_and_rejoined([(24, 0)], &rejoin(1, 32, 32, 6));
     assert_eq!(layout(&v2), [24, 1]);
 
-    // Two large fragments in the middle, swallowed: 7 * 4 >= 26.
+    // Two large pieces in the middle, swallowed: 7 * 4 >= 26.
     let v1 = with_singles(27, &[0, 1, 12, 13, 24, 25, 26]);
     assert_eq!(layout(&v1), [1, 1, 10, 1, 1, 10, 1, 1, 1]);
     let v2 = v1.with_replaced_and_rejoined([(26, 0)], &rejoin(1, 32, 32, 4));
@@ -1134,7 +1133,7 @@ fn whole_window_join_is_preferred_when_it_passes() {
 }
 
 #[test]
-fn too_sparse_window_with_several_large_fragments() {
+fn too_sparse_window_with_several_large_pieces() {
     // 7 * 4 < 30: the whole fails, each pair passes.
     let v1 = with_singles(31, &[0, 1, 14, 15, 28, 29, 30]);
     assert_eq!(layout(&v1), [1, 1, 12, 1, 1, 12, 1, 1, 1]);
@@ -1230,8 +1229,8 @@ fn budget_can_run_out_between_the_sides_of_a_window() {
 }
 
 #[test]
-fn trailing_large_fragments_stay_untouched_and_in_order() {
-    // Build `[1] [1] [1] [5] [6] [1]`; the `[6]` is a joined fragment so
+fn trailing_large_pieces_stay_untouched_and_in_order() {
+    // Build `[1] [1] [1] [5] [6] [1]`; the `[6]` is a joined piece so
     // that it does not merge with the `[5]` view.
     let v1 = with_singles(15, &[8, 10, 12, 14]);
     let v2 = v1.with_replaced_and_rejoined([(0, 100)], &rejoin(1, 6, 6, 4));
@@ -1244,7 +1243,7 @@ fn trailing_large_fragments_stay_untouched_and_in_order() {
     for i in 3..14 {
         assert!(ptr::eq(&v3[i], &v4[i]));
     }
-    let slices: Vec<&[u64]> = v4.slices().collect();
+    let slices: Vec<&[u64]> = v4.pieces().collect();
     assert_eq!(slices[0], [100, 101, 102]);
     assert_eq!(slices[1], [3, 4, 5, 6, 7]);
     assert_eq!(slices[2], [1008, 9, 1010, 11, 1012, 13]);
@@ -1347,7 +1346,7 @@ fn rejoin_with_groups() {
 #[test]
 fn append_shares_values_and_keeps_dense_indexes() {
     let a = numbers::<1>(5);
-    let b: FragmentedVec<u64> = (10..13).collect();
+    let b: PieceVec<u64> = (10..13).collect();
     let c = a.with_appended(&b);
     assert_eq!(c.len(), 8);
     assert_eq!(c.part_count(), 2);
@@ -1360,12 +1359,12 @@ fn append_shares_values_and_keeps_dense_indexes() {
     for i in 0..3 {
         assert!(ptr::eq(&c[5 + i], &b[i]));
     }
-    assert_eq!(c.fragment_count(), 2);
+    assert_eq!(c.piece_count(), 2);
 
-    let from_new = FragmentedVec::new().with_appended(&a);
+    let from_new = PieceVec::new().with_appended(&a);
     assert_eq!(from_new.part_count(), 1);
     assert_eq!(from_new, a);
-    let nothing = a.with_appended(&FragmentedVec::new());
+    let nothing = a.with_appended(&PieceVec::new());
     assert_eq!(nothing.part_count(), 1);
     assert_eq!(nothing, a);
 }
@@ -1384,7 +1383,7 @@ fn append_multi_part_vectors() {
 #[test]
 fn empty_parts_stay_parts() {
     let a = numbers::<1>(3);
-    let empty: FragmentedVec<u64> = Vec::new().into();
+    let empty: PieceVec<u64> = Vec::new().into();
     let v = a
         .with_appended(&empty)
         .with_appended(&a)
@@ -1392,7 +1391,7 @@ fn empty_parts_stay_parts() {
     assert_eq!(v.part_count(), 4);
     assert_eq!(v.part_range(1), 3..3);
     assert_eq!(v.part_range(3), 6..6);
-    assert_eq!(v.fragment_count(), 2);
+    assert_eq!(v.piece_count(), 2);
     assert_eq!(v.to_vec(), [0, 1, 2, 0, 1, 2]);
     assert_eq!(v.iter().len(), 6);
     assert_eq!(v.iter().count(), 6);
@@ -1402,11 +1401,11 @@ fn empty_parts_stay_parts() {
     assert_eq!(w.to_vec(), [0, 1, 20, 30, 1, 2]);
     assert_eq!(w.part_count(), 4);
     // An empty part can be replaced by another empty vector.
-    let x = w.with_replaced_part(1, &FragmentedVec::from(Vec::new()));
+    let x = w.with_replaced_part(1, &PieceVec::from(Vec::new()));
     assert_eq!(x, w);
     assert_eq!(x.part_count(), 4);
 
-    let only_empty = FragmentedVec::<u64>::new()
+    let only_empty = PieceVec::<u64>::new()
         .with_appended(&empty)
         .with_appended(&empty);
     assert_eq!(only_empty.part_count(), 2);
@@ -1417,8 +1416,8 @@ fn empty_parts_stay_parts() {
 #[test]
 fn with_replaced_uses_global_indexes_across_parts() {
     let a = numbers::<1>(4);
-    let b: FragmentedVec<u64> = (10..15).collect();
-    let c: FragmentedVec<u64> = (20..23).collect();
+    let b: PieceVec<u64> = (10..15).collect();
+    let c: PieceVec<u64> = (20..23).collect();
     let v = a.with_appended(&b).with_appended(&c);
     // First and last index of every part, in one batch.
     let w = v.with_replaced([(11, 222), (0, 0), (3, 33), (4, 110), (8, 114), (9, 220)]);
@@ -1431,7 +1430,7 @@ fn with_replaced_uses_global_indexes_across_parts() {
     for i in [1, 2, 5, 6, 7, 10] {
         assert!(ptr::eq(&v[i], &w[i]));
     }
-    // Untouched parts keep their fragments.
+    // Untouched parts keep their pieces.
     let only_middle = v.with_replaced([(6, 0)]);
     assert_eq!(layout(&only_middle), [4, 2, 1, 2, 3]);
     for i in (0..4).chain(9..12) {
@@ -1443,7 +1442,7 @@ fn with_replaced_uses_global_indexes_across_parts() {
 #[test]
 fn replace_part_with_the_same_vector_is_a_no_op() {
     let a = numbers::<1>(4);
-    let b: FragmentedVec<u64> = (10..15).collect();
+    let b: PieceVec<u64> = (10..15).collect();
     let v = a.with_appended(&b);
     let w = v.with_replaced_part(1, &b);
     assert_eq!(w, v);
@@ -1456,8 +1455,8 @@ fn replace_part_with_the_same_vector_is_a_no_op() {
 #[test]
 fn replace_part_with_a_newer_copy() {
     let a = numbers::<1>(4);
-    let b: FragmentedVec<u64> = (10..15).collect();
-    let c: FragmentedVec<u64> = (20..23).collect();
+    let b: PieceVec<u64> = (10..15).collect();
+    let c: PieceVec<u64> = (20..23).collect();
     let v = a.with_appended(&b).with_appended(&c);
     let b2 = b.with_replaced([(1, 111), (4, 114)]);
     let w = v.with_replaced_part(1, &b2);
@@ -1506,8 +1505,8 @@ fn replaced_part_keeps_its_own_clock() {
 #[test]
 fn parts_with_groups() {
     let a = numbers::<4>(8);
-    let b: FragmentedVec<u64, 4> = (100..104).collect();
-    let short: FragmentedVec<u64, 4> = (200..206).collect();
+    let b: PieceVec<u64, 4> = (100..104).collect();
+    let short: PieceVec<u64, 4> = (200..206).collect();
     let v = a.with_appended(&b).with_appended(&short);
     assert_eq!(v.len(), 18);
     assert_eq!(v.part_range(2), 12..18);
@@ -1561,7 +1560,7 @@ fn append_after_a_short_last_part_panics() {
 
 #[test]
 fn append_to_empty_vectors_with_groups() {
-    let empty: FragmentedVec<u64, 3> = Vec::new().into();
+    let empty: PieceVec<u64, 3> = Vec::new().into();
     let v = empty.with_appended(&numbers::<3>(5));
     assert_eq!(v.part_count(), 2);
     assert_eq!(v.part_range(1), 0..5);
@@ -1595,8 +1594,8 @@ fn iterator_size_is_exact_while_iterating() {
 fn iterator_count_clone_and_fold_mid_way() {
     let v = numbers::<3>(21)
         .with_replaced([(0, 100), (7, 107), (20, 120)])
-        .with_appended(&FragmentedVec::from(Vec::new()));
-    let v = FragmentedVec::<u64, 3>::from(vec![50, 51, 52])
+        .with_appended(&PieceVec::from(Vec::new()));
+    let v = PieceVec::<u64, 3>::from(vec![50, 51, 52])
         .with_appended(&v)
         .with_appended(&numbers::<3>(2));
     let model = v.to_vec();
@@ -1620,11 +1619,11 @@ fn iterator_count_clone_and_fold_mid_way() {
 
 #[test]
 fn iterator_of_empty_vectors() {
-    let new: FragmentedVec<u64> = FragmentedVec::new();
+    let new: PieceVec<u64> = PieceVec::new();
     assert_eq!(new.iter().len(), 0);
     assert_eq!(new.iter().next(), None);
     assert_eq!(new.iter().fold(7, |acc, _| acc + 1), 7);
-    let empty: FragmentedVec<u64, 16> = FragmentedVec::from(Vec::new());
+    let empty: PieceVec<u64, 16> = PieceVec::from(Vec::new());
     assert_eq!(empty.iter().size_hint(), (0, Some(0)));
     assert_eq!(empty.iter().clone().next(), None);
 }
@@ -1711,7 +1710,7 @@ fn replaced_group_dies_with_the_last_version_that_sees_it() {
 
 #[test]
 fn replaced_original_value_is_kept_alive_by_views_of_its_allocation() {
-    // An allocation is freed only once no fragment points into it: the
+    // An allocation is freed only once no piece points into it: the
     // views `[0..3]` and `[4..8]` of `v1` keep the original value 3 alive.
     let registry = Arc::new(Registry::default());
     let v0 = tracked::<1>(&registry, 8);
@@ -1773,9 +1772,9 @@ fn panicking_copy_does_not_leak() {
 #[test]
 fn send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<FragmentedVec<String>>();
-    assert_send_sync::<FragmentedVec<String, 16>>();
-    assert_send_sync::<FragmentedVecIter<'static, String>>();
+    assert_send_sync::<PieceVec<String>>();
+    assert_send_sync::<PieceVec<String, 16>>();
+    assert_send_sync::<PieceVecIter<'static, String>>();
     assert_send_sync::<Rejoin>();
 
     // Fails to compile (ambiguous impl) if the type is Send / Sync.
@@ -1790,17 +1789,17 @@ fn send_and_sync() {
     impl<T: ?Sized> AmbiguousIfSync<()> for T {}
     impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
 
-    <FragmentedVec<std::rc::Rc<u8>> as AmbiguousIfSend<_>>::some_item();
-    <FragmentedVec<std::rc::Rc<u8>> as AmbiguousIfSync<_>>::some_item();
+    <PieceVec<std::rc::Rc<u8>> as AmbiguousIfSend<_>>::some_item();
+    <PieceVec<std::rc::Rc<u8>> as AmbiguousIfSync<_>>::some_item();
     // `Cell` is Send but not Sync, so the vector is neither.
-    <FragmentedVec<std::cell::Cell<u8>> as AmbiguousIfSend<_>>::some_item();
-    <FragmentedVec<std::cell::Cell<u8>> as AmbiguousIfSync<_>>::some_item();
+    <PieceVec<std::cell::Cell<u8>> as AmbiguousIfSend<_>>::some_item();
+    <PieceVec<std::cell::Cell<u8>> as AmbiguousIfSync<_>>::some_item();
 }
 
 #[test]
 fn copies_derived_on_several_threads() {
-    let base: FragmentedVec<String, 2> = (0..64).map(|i| i.to_string()).collect();
-    let results: Vec<(usize, FragmentedVec<String, 2>)> = thread::scope(|scope| {
+    let base: PieceVec<String, 2> = (0..64).map(|i| i.to_string()).collect();
+    let results: Vec<(usize, PieceVec<String, 2>)> = thread::scope(|scope| {
         let handles: Vec<_> = (0..4)
             .map(|t| {
                 let base = &base;
@@ -1840,7 +1839,7 @@ fn copies_derived_on_several_threads() {
 // Randomized model test
 // ---------------------------------------------------------------------------
 
-type Version<const G: usize> = (FragmentedVec<String, G>, Vec<String>);
+type Version<const G: usize> = (PieceVec<String, G>, Vec<String>);
 
 fn random_batch(rng: &mut Rng, len: usize, tag: usize) -> Vec<(usize, String)> {
     if len == 0 {
@@ -1908,7 +1907,7 @@ fn run_model<const G: usize>(part_lens: &[usize], seed: u64) {
         .enumerate()
         .map(|(p, &len)| {
             let model: Vec<String> = (0..len).map(|i| format!("p{p}-{i}")).collect();
-            (FragmentedVec::from(model.clone()), model)
+            (PieceVec::from(model.clone()), model)
         })
         .collect();
     let initial = if own_parts.len() == 1 {
@@ -1916,7 +1915,7 @@ fn run_model<const G: usize>(part_lens: &[usize], seed: u64) {
     } else {
         own_parts
             .iter()
-            .fold(FragmentedVec::new(), |acc, (v, _)| acc.with_appended(v))
+            .fold(PieceVec::new(), |acc, (v, _)| acc.with_appended(v))
     };
     let initial_model: Vec<String> = own_parts.iter().flat_map(|(_, m)| m.clone()).collect();
     check(&initial, &initial_model);

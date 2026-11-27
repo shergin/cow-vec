@@ -3,44 +3,44 @@ use std::iter::FusedIterator;
 use std::ops::{Index, Range};
 use std::sync::Arc;
 
-/// When a copy joins fragments back together.
+/// When a copy joins pieces back together.
 ///
-/// Every copy that replaces elements cuts fragments, so a vector that is
-/// copied again and again turns into many small fragments. Joining copies
-/// the values of several neighbouring fragments into one new allocation,
+/// Every copy that replaces elements cuts pieces, so a vector that is
+/// copied again and again turns into many small pieces. Joining copies
+/// the values of several neighbouring pieces into one new allocation,
 /// which restores contiguous memory at the price of cloning those values.
 ///
-/// Only *settled* fragments are joined: fragments whose values were not
+/// Only *settled* pieces are joined: pieces whose values were not
 /// replaced for the last [`min_age`](Self::min_age) copies. Elements that
 /// keep changing are left alone, because the next copy would cut them out
 /// again.
 ///
 /// Age is counted per part, in copies that replaced an element of that
-/// part, and a copy joins fragments only in the parts it replaces elements
+/// part, and a copy joins pieces only in the parts it replaces elements
 /// in. A copy that replaces nothing joins nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rejoin {
-    /// A fragment is settled once its part was copied this many times
-    /// after the copy that produced the fragment's newest value. Must be at
+    /// A piece is settled once its part was copied this many times
+    /// after the copy that produced the piece's newest value. Must be at
     /// least 1.
     pub min_age: u64,
-    /// The largest number of elements one joined fragment may hold. Must be
+    /// The largest number of elements one joined piece may hold. Must be
     /// at least 1.
     pub max_window: usize,
     /// The largest number of elements a single copy clones in order to
-    /// join fragments, over all the parts it touches (they are served in
+    /// join pieces, over all the parts it touches (they are served in
     /// order). Must not be less than `max_window`. Work that does not fit
     /// is picked up by the next copy, from where this one stopped.
     pub budget: usize,
-    /// Neighbouring settled fragments are joined only when that removes at
-    /// least one fragment for every `sparsity` elements cloned. A larger
+    /// Neighbouring settled pieces are joined only when that removes at
+    /// least one piece for every `sparsity` elements cloned. A larger
     /// value joins more eagerly. Must be at least 1.
     ///
-    /// For the same reason a fragment longer than `sparsity` is never the
-    /// first or the last fragment of a join: cloning it would cost more
-    /// than getting rid of one fragment is worth. It is swallowed when it
+    /// For the same reason a piece longer than `sparsity` is never the
+    /// first or the last piece of a join: cloning it would cost more
+    /// than getting rid of one piece is worth. It is swallowed when it
     /// sits between enough small ones; when it does not, the small
-    /// fragments on each side of it are joined on their own.
+    /// pieces on each side of it are joined on their own.
     pub sparsity: usize,
 }
 
@@ -68,21 +68,21 @@ impl Default for Rejoin {
 }
 
 /// A contiguous run of elements inside one shared allocation.
-struct Fragment<T> {
-    /// The allocation holding the values. Several fragments, in this and in
+struct Piece<T> {
+    /// The allocation holding the values. Several pieces, in this and in
     /// other vectors, may point into the same allocation.
     owner: Arc<[T]>,
-    /// Position of the fragment's first value inside `owner`.
+    /// Position of the piece's first value inside `owner`.
     offset: usize,
-    /// Index of the fragment's first value, relative to its part.
+    /// Index of the piece's first value, relative to its part.
     start: usize,
     len: usize,
-    /// The part's generation when the newest value of this fragment was
+    /// The part's generation when the newest value of this piece was
     /// written.
     born: u64,
 }
 
-impl<T> Clone for Fragment<T> {
+impl<T> Clone for Piece<T> {
     fn clone(&self) -> Self {
         Self {
             owner: Arc::clone(&self.owner),
@@ -91,13 +91,13 @@ impl<T> Clone for Fragment<T> {
     }
 }
 
-impl<T> Fragment<T> {
+impl<T> Piece<T> {
     #[inline]
     fn values(&self) -> &[T] {
         &self.owner[self.offset..self.offset + self.len]
     }
 
-    /// The piece of this fragment covering the part-relative indexes
+    /// The sub-range of this piece covering the part-relative indexes
     /// `from..to`. Shares the allocation: nothing is copied and no value
     /// changes its address.
     fn view(&self, from: usize, to: usize) -> Self {
@@ -112,19 +112,19 @@ impl<T> Fragment<T> {
 }
 
 /// One vector that was built from values, as it sits inside a (possibly
-/// concatenated) `FragmentedVec`. A part keeps its own clock, so the ages
-/// of its fragments mean the same thing wherever the part is placed.
+/// concatenated) `PieceVec`. A part keeps its own clock, so the ages
+/// of its pieces mean the same thing wherever the part is placed.
 struct Part<T> {
     /// Index of the part's first element in the whole vector.
     start: usize,
     len: usize,
-    /// The fragments in index order. Together they hold every element of
+    /// The pieces in index order. Together they hold every element of
     /// the part exactly once. Shared with every copy that did not replace
     /// an element of this part.
-    fragments: Arc<Vec<Fragment<T>>>,
+    pieces: Arc<Vec<Piece<T>>>,
     /// How many copies replaced elements of this part since it was built.
     generation: u64,
-    /// Part-relative index where the next search for fragments to join
+    /// Part-relative index where the next search for pieces to join
     /// starts.
     cursor: usize,
 }
@@ -132,21 +132,21 @@ struct Part<T> {
 impl<T> Clone for Part<T> {
     fn clone(&self) -> Self {
         Self {
-            fragments: Arc::clone(&self.fragments),
+            pieces: Arc::clone(&self.pieces),
             ..*self
         }
     }
 }
 
-/// An immutable vector whose copies share contiguous fragments.
+/// An immutable vector whose copies share contiguous pieces.
 ///
-/// A `FragmentedVec` is built from all of its values at once and never
+/// A `PieceVec` is built from all of its values at once and never
 /// changes afterwards. The only way to "write" is to ask for a copy with
 /// some elements replaced ([`with_replaced`](Self::with_replaced)). The copy
 /// shares every untouched element with the original:
 ///
 /// ```text
-/// built:        [ a b c d e f g h ]                    one fragment
+/// built:        [ a b c d e f g h ]                    one piece
 /// replace d:    [ a b c ] [ D ] [ e f g h ]            views + one new value
 /// replace g:    [ a b c ] [ D ] [ e f ] [ G ] [ h ]
 /// ```
@@ -156,8 +156,8 @@ impl<T> Clone for Part<T> {
 /// touched, and values that do not change stay contiguous in memory.
 ///
 /// Memory is released allocation by allocation, with no arena and nothing
-/// to compact: an allocation is freed as soon as no fragment of any live
-/// vector points into it. A replaced value that had a fragment of its own
+/// to compact: an allocation is freed as soon as no piece of any live
+/// vector points into it. A replaced value that had a piece of its own
 /// therefore dies with the last vector that can see it. A replaced value
 /// that sits inside a larger allocation, such as the one the vector was
 /// built in or one made by a join, stays there until the neighbours that
@@ -169,13 +169,13 @@ impl<T> Clone for Part<T> {
 /// so an indexed read is one load from that list and one dereference, with
 /// no search and no data-dependent branch. [`get`](Self::get) adds only the
 /// bounds check; [`get_unchecked`](Self::get_unchecked) has no branch at
-/// all. Iteration walks the fragments, which are plain slices
-/// ([`slices`](Self::slices)).
+/// all. Iteration walks the pieces, which are plain slices
+/// ([`pieces`](Self::pieces)).
 ///
 /// # What a copy costs
 ///
 /// A copy that replaces elements copies the pointer list (8 bytes per
-/// group, so per element by default), rebuilds the fragment list of the
+/// group, so per element by default), rebuilds the piece list of the
 /// parts it touches, and allocates the replaced values. It does not depend
 /// on how many elements are *not* replaced beyond that pointer copy.
 /// [`Clone`] is O(1).
@@ -184,17 +184,17 @@ impl<T> Clone for Part<T> {
 ///
 /// `GROUP` trades the size of the pointer list against copying. With the
 /// default of 1 there is a pointer per element and a replaced element
-/// becomes a fragment of its own. With `GROUP = n` there is one pointer per
+/// becomes a piece of its own. With `GROUP = n` there is one pointer per
 /// `n` consecutive elements, so the list (and its copy) is `n` times
 /// smaller, and replacing an element clones the other elements of its group
-/// into the new fragment. Reads stay one load and one dereference. Powers
+/// into the new piece. Reads stay one load and one dereference. Powers
 /// of two keep the index arithmetic to a shift and a mask.
 ///
-/// # Fragmentation
+/// # Rejoining
 ///
-/// Every copy cuts fragments, so a long chain of copies ends up with many
+/// Every copy cuts pieces, so a long chain of copies ends up with many
 /// of them. [`with_replaced_and_rejoined`](Self::with_replaced_and_rejoined)
-/// additionally joins fragments that have not changed for a while; see
+/// additionally joins pieces that have not changed for a while; see
 /// [`Rejoin`].
 ///
 /// # Parts
@@ -202,14 +202,14 @@ impl<T> Clone for Part<T> {
 /// Several vectors can be placed behind one index space with
 /// [`with_appended`](Self::with_appended), and one of them swapped for a
 /// newer version with [`with_replaced_part`](Self::with_replaced_part).
-/// Both share the fragments of their inputs: only pointers are copied.
+/// Both share the pieces of their inputs: only pointers are copied.
 ///
 /// # Example
 ///
 /// ```
-/// use cow_vec::FragmentedVec;
+/// use cow_vec::PieceVec;
 ///
-/// let base: FragmentedVec<String> =
+/// let base: PieceVec<String> =
 ///     ["a", "b", "c", "d"].into_iter().map(String::from).collect();
 /// let next = base.with_replaced([(2, String::from("C"))]);
 ///
@@ -217,9 +217,9 @@ impl<T> Clone for Part<T> {
 /// assert_eq!(next[2], "C");
 /// // Untouched elements are the very same values, not copies.
 /// assert!(std::ptr::eq(&base[0], &next[0]));
-/// assert_eq!(next.fragment_count(), 3);
+/// assert_eq!(next.piece_count(), 3);
 /// ```
-pub struct FragmentedVec<T, const GROUP: usize = 1> {
+pub struct PieceVec<T, const GROUP: usize = 1> {
     /// First entry of `table`, cached so that a read is a single load.
     pointers: *const *const T,
     len: usize,
@@ -228,16 +228,16 @@ pub struct FragmentedVec<T, const GROUP: usize = 1> {
     parts: Arc<[Part<T>]>,
 }
 
-// SAFETY: The raw pointers point into allocations owned by the fragments of
+// SAFETY: The raw pointers point into allocations owned by the pieces of
 // `parts`, which the vector keeps alive, and into `table`. Nothing is ever
-// written through them: values are immutable once a fragment exists, and
+// written through them: values are immutable once a piece exists, and
 // only `&T` is handed out. So sharing or sending the vector is as safe as
 // sharing or sending the `Arc<[T]>` allocations themselves.
-unsafe impl<T: Send + Sync, const GROUP: usize> Send for FragmentedVec<T, GROUP> {}
-unsafe impl<T: Send + Sync, const GROUP: usize> Sync for FragmentedVec<T, GROUP> {}
+unsafe impl<T: Send + Sync, const GROUP: usize> Send for PieceVec<T, GROUP> {}
+unsafe impl<T: Send + Sync, const GROUP: usize> Sync for PieceVec<T, GROUP> {}
 
-impl<T, const GROUP: usize> Clone for FragmentedVec<T, GROUP> {
-    /// O(1): shares the pointer list and the fragments.
+impl<T, const GROUP: usize> Clone for PieceVec<T, GROUP> {
+    /// O(1): shares the pointer list and the pieces.
     fn clone(&self) -> Self {
         Self {
             pointers: self.pointers,
@@ -248,13 +248,13 @@ impl<T, const GROUP: usize> Clone for FragmentedVec<T, GROUP> {
     }
 }
 
-impl<T, const GROUP: usize> Default for FragmentedVec<T, GROUP> {
+impl<T, const GROUP: usize> Default for PieceVec<T, GROUP> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
+impl<T, const GROUP: usize> PieceVec<T, GROUP> {
     /// Compile-time check; referenced by every constructor.
     const GROUP_IS_NOT_ZERO: () = assert!(GROUP > 0, "GROUP must be at least 1");
 
@@ -317,10 +317,10 @@ impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
     }
 
     /// Returns an iterator over the elements, in index order.
-    pub fn iter(&self) -> FragmentedVecIter<'_, T> {
-        FragmentedVecIter {
+    pub fn iter(&self) -> PieceVecIter<'_, T> {
+        PieceVecIter {
             parts: self.parts.iter(),
-            fragments: Default::default(),
+            pieces: Default::default(),
             values: Default::default(),
             remaining: self.len,
         }
@@ -330,15 +330,15 @@ impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
     ///
     /// This is the fastest way to read everything: elements that were never
     /// replaced come back as long slices of one allocation.
-    pub fn slices(&self) -> impl Iterator<Item = &[T]> + '_ {
+    pub fn pieces(&self) -> impl Iterator<Item = &[T]> + '_ {
         self.parts
             .iter()
-            .flat_map(|part| part.fragments.iter().map(Fragment::values))
+            .flat_map(|part| part.pieces.iter().map(Piece::values))
     }
 
-    /// Returns the number of fragments the elements are stored in.
-    pub fn fragment_count(&self) -> usize {
-        self.parts.iter().map(|part| part.fragments.len()).sum()
+    /// Returns the number of pieces the elements are stored in.
+    pub fn piece_count(&self) -> usize {
+        self.parts.iter().map(|part| part.pieces.len()).sum()
     }
 
     /// Returns the number of vectors this one was put together from with
@@ -360,7 +360,7 @@ impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
     /// Returns the vector with the parts of `other` placed after the
     /// elements of this one.
     ///
-    /// Shares the fragments of both: only the pointer lists are copied.
+    /// Shares the pieces of both: only the pointer lists are copied.
     ///
     /// # Panics
     /// Panics if `GROUP > 1` and the length of this vector is not a multiple
@@ -391,7 +391,7 @@ impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
     /// `part`.
     ///
     /// `other` must be a single part of the same length, typically a newer
-    /// copy of the vector that was appended there. Its fragments are
+    /// copy of the vector that was appended there. Its pieces are
     /// shared: only the pointer list is copied.
     ///
     /// # Panics
@@ -402,7 +402,7 @@ impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
         assert_eq!(other.parts.len(), 1, "the replacement must be one part");
         assert_eq!(old.len, other.len, "a part must keep its length");
         let new = &other.parts[0];
-        if Arc::ptr_eq(&old.fragments, &new.fragments) {
+        if Arc::ptr_eq(&old.pieces, &new.pieces) {
             return self.clone();
         }
 
@@ -421,14 +421,14 @@ impl<T, const GROUP: usize> FragmentedVec<T, GROUP> {
     }
 }
 
-impl<T: Clone, const GROUP: usize> FragmentedVec<T, GROUP> {
+impl<T: Clone, const GROUP: usize> PieceVec<T, GROUP> {
     /// Returns a copy of this vector in which every value of `updates`
     /// takes the place of the element at its index.
     ///
     /// The updates may come in any order. With `GROUP = 1` each replaced
-    /// element becomes a fragment of its own and no other value is cloned;
+    /// element becomes a piece of its own and no other value is cloned;
     /// with a larger `GROUP` the rest of its group is cloned into the new
-    /// fragment. Everything else is shared with `self`, which is left
+    /// piece. Everything else is shared with `self`, which is left
     /// untouched. An empty `updates` gives back a clone of `self`.
     ///
     /// # Panics
@@ -441,7 +441,7 @@ impl<T: Clone, const GROUP: usize> FragmentedVec<T, GROUP> {
     }
 
     /// Like [`with_replaced`](Self::with_replaced), and additionally joins
-    /// settled fragments of the parts it touches, as `rejoin` describes.
+    /// settled pieces of the parts it touches, as `rejoin` describes.
     ///
     /// Use it for the copies that live on; a copy that is about to be
     /// thrown away gains nothing from the extra work.
@@ -461,7 +461,7 @@ impl<T: Clone, const GROUP: usize> FragmentedVec<T, GROUP> {
     /// Copies the elements into a `Vec`.
     pub fn to_vec(&self) -> Vec<T> {
         let mut values = Vec::with_capacity(self.len);
-        for slice in self.slices() {
+        for slice in self.pieces() {
             values.extend_from_slice(slice);
         }
         values
@@ -486,7 +486,7 @@ impl<T: Clone, const GROUP: usize> FragmentedVec<T, GROUP> {
         let mut table: Vec<*const T> = Vec::clone(&self.table);
         let mut updates = updates.into_iter().peekable();
         let mut parts = Vec::with_capacity(self.parts.len());
-        // Elements this copy may still clone to join fragments.
+        // Elements this copy may still clone to join pieces.
         let mut budget = rejoin.map_or(0, |rejoin| rejoin.budget);
         for part in self.parts.iter() {
             let end = part.start + part.len;
@@ -514,26 +514,25 @@ impl<T: Clone> Part<T> {
         budget: &mut usize,
     ) -> Self {
         let generation = self.generation + 1;
-        let mut fragments = Vec::with_capacity(self.fragments.len() + 2 * updates.len());
-        for fragment in self.fragments.iter() {
-            let end = fragment.start + fragment.len;
-            // First index of this fragment that is not yet in `fragments`.
-            let mut kept = fragment.start;
+        let mut pieces = Vec::with_capacity(self.pieces.len() + 2 * updates.len());
+        for piece in self.pieces.iter() {
+            let end = piece.start + piece.len;
+            // First index of this piece that is not yet in `pieces`.
+            let mut kept = piece.start;
             while let Some((index, _)) = updates.peek() {
                 let local = *index - self.start;
                 if local >= end {
                     break;
                 }
-                // Fragments begin and end on group boundaries (or at the
+                // Pieces begin and end on group boundaries (or at the
                 // end of the part), so the group lies inside this one.
                 let group_start = local - local % GROUP;
                 let group_end = (group_start + GROUP).min(self.len);
                 debug_assert!(kept <= group_start && group_end <= end);
                 if group_start > kept {
-                    fragments.push(fragment.view(kept, group_start));
+                    pieces.push(piece.view(kept, group_start));
                 }
-                let old =
-                    &fragment.values()[group_start - fragment.start..group_end - fragment.start];
+                let old = &piece.values()[group_start - piece.start..group_end - piece.start];
                 let owner: Arc<[T]> = old
                     .iter()
                     .enumerate()
@@ -546,7 +545,7 @@ impl<T: Clone> Part<T> {
                     })
                     .collect();
                 groups[group_start / GROUP] = owner.as_ptr();
-                fragments.push(Fragment {
+                pieces.push(Piece {
                     owner,
                     offset: 0,
                     start: group_start,
@@ -555,10 +554,10 @@ impl<T: Clone> Part<T> {
                 });
                 kept = group_end;
             }
-            if kept == fragment.start {
-                fragments.push(fragment.clone());
+            if kept == piece.start {
+                pieces.push(piece.clone());
             } else if kept < end {
-                fragments.push(fragment.view(kept, end));
+                pieces.push(piece.view(kept, end));
             }
         }
 
@@ -570,78 +569,78 @@ impl<T: Clone> Part<T> {
                 cursor: self.cursor,
                 rejoin,
                 budget,
-                out: Vec::with_capacity(fragments.len()),
+                out: Vec::with_capacity(pieces.len()),
                 window: Vec::new(),
                 window_len: 0,
                 run: Vec::new(),
                 run_len: 0,
                 unpaid: None,
             };
-            for fragment in fragments {
-                joiner.push(fragment);
+            for piece in pieces {
+                joiner.push(piece);
             }
-            (fragments, cursor) = joiner.finish();
+            (pieces, cursor) = joiner.finish();
         }
 
         Self {
             start: self.start,
             len: self.len,
-            fragments: Arc::new(fragments),
+            pieces: Arc::new(pieces),
             generation,
             cursor,
         }
     }
 }
 
-/// Joins neighbouring settled fragments while a part's fragment list is
+/// Joins neighbouring settled pieces while a part's piece list is
 /// being rebuilt.
 struct Joiner<'a, T, const GROUP: usize> {
     /// The pointer list, from the part's first group on.
     groups: &'a mut [*const T],
     generation: u64,
-    /// Fragments that start before this index are skipped in this pass.
+    /// Pieces that start before this index are skipped in this pass.
     cursor: usize,
     rejoin: &'a Rejoin,
     /// Elements the copy may still clone, shared by all its parts.
     budget: &'a mut usize,
-    out: Vec<Fragment<T>>,
-    /// Consecutive settled fragments that are not in `out` yet.
-    window: Vec<Fragment<T>>,
+    out: Vec<Piece<T>>,
+    /// Consecutive settled pieces that are not in `out` yet.
+    window: Vec<Piece<T>>,
     window_len: usize,
-    /// The fragments of the window that are about to become one fragment.
-    run: Vec<Fragment<T>>,
+    /// The pieces of the window that are about to become one piece.
+    run: Vec<Piece<T>>,
     run_len: usize,
     /// Start of the first window worth joining that the budget did not
-    /// cover. Once set, the rest of the pass only copies fragments over.
+    /// cover. Once set, the rest of the pass only copies pieces over.
     unpaid: Option<usize>,
 }
 
 impl<T: Clone, const GROUP: usize> Joiner<'_, T, GROUP> {
-    fn push(&mut self, fragment: Fragment<T>) {
+    fn push(&mut self, piece: Piece<T>) {
         let can_join = self.unpaid.is_none()
-            && fragment.start >= self.cursor
-            && self.generation - fragment.born >= self.rejoin.min_age
-            && fragment.len <= self.rejoin.max_window;
-        if !can_join || self.window_len + fragment.len > self.rejoin.max_window {
+            && piece.start >= self.cursor
+            && self.generation - piece.born >= self.rejoin.min_age
+            && piece.len <= self.rejoin.max_window;
+        if !can_join || self.window_len + piece.len > self.rejoin.max_window {
             self.close_window();
         }
         // Closing the window can run out of budget, which ends all joining.
-        // A large fragment does not open a window: see `Rejoin::sparsity`.
-        let opens_with_large = self.window.is_empty() && fragment.len > self.rejoin.sparsity;
+        // A large piece does not open a window: see `Rejoin::sparsity`.
+        let opens_with_large = self.window.is_empty() && piece.len > self.rejoin.sparsity;
         if can_join && self.unpaid.is_none() && !opens_with_large {
-            self.window_len += fragment.len;
-            self.window.push(fragment);
+            self.window_len += piece.len;
+            self.window.push(piece);
         } else {
-            self.out.push(fragment);
+            self.out.push(piece);
         }
     }
 
     /// Moves the window to `out`, joining what is worth joining.
     ///
-    /// Large fragments at the end of the window stay as they are, as they
-    /// do at its start. The rest becomes one fragment if that is worth its
-    /// cost. If it is not, the large fragments inside the window stay too,
-    /// and each stretch of small fragments between them is judged alone.
+    /// Large pieces at the end of the window stay as they are, as they
+    /// do at its start. The rest becomes one piece if that is worth its
+    /// cost. If it is not, the large pieces inside the window stay too,
+    /// and each stretch of small pieces between them is judged alone.
     fn close_window(&mut self) {
         let sparsity = self.rejoin.sparsity;
         let mut window = std::mem::take(&mut self.window);
@@ -649,15 +648,15 @@ impl<T: Clone, const GROUP: usize> Joiner<'_, T, GROUP> {
         while end > 0 && window[end - 1].len > sparsity {
             end -= 1;
         }
-        let len: usize = window[..end].iter().map(|fragment| fragment.len).sum();
+        let len: usize = window[..end].iter().map(|piece| piece.len).sum();
         let whole = Self::is_worth_joining(end, len, sparsity);
-        for (position, fragment) in window.drain(..).enumerate() {
-            if position >= end || (!whole && fragment.len > sparsity) {
+        for (position, piece) in window.drain(..).enumerate() {
+            if position >= end || (!whole && piece.len > sparsity) {
                 self.close_run();
-                self.out.push(fragment);
+                self.out.push(piece);
             } else {
-                self.run_len += fragment.len;
-                self.run.push(fragment);
+                self.run_len += piece.len;
+                self.run.push(piece);
             }
         }
         self.close_run();
@@ -666,13 +665,13 @@ impl<T: Clone, const GROUP: usize> Joiner<'_, T, GROUP> {
         self.window_len = 0;
     }
 
-    /// Whether replacing `count` fragments holding `len` elements by one is
+    /// Whether replacing `count` pieces holding `len` elements by one is
     /// worth cloning those elements.
     fn is_worth_joining(count: usize, len: usize, sparsity: usize) -> bool {
         count > 1 && (count - 1) * sparsity >= len
     }
 
-    /// Moves the run to `out`: as one new fragment if joining it is worth
+    /// Moves the run to `out`: as one new piece if joining it is worth
     /// its cost and the budget allows it, unchanged otherwise.
     fn close_run(&mut self) {
         let worth_it = Self::is_worth_joining(self.run.len(), self.run_len, self.rejoin.sparsity);
@@ -683,11 +682,11 @@ impl<T: Clone, const GROUP: usize> Joiner<'_, T, GROUP> {
             let start = self.run[0].start;
             let mut values = Vec::with_capacity(self.run_len);
             let mut born = 0;
-            for fragment in self.run.drain(..) {
-                values.extend_from_slice(fragment.values());
-                // The joined fragment is as old as its newest value, so it
+            for piece in self.run.drain(..) {
+                values.extend_from_slice(piece.values());
+                // The joined piece is as old as its newest value, so it
                 // is settled right away and can take part in a later join.
-                born = born.max(fragment.born);
+                born = born.max(piece.born);
             }
             let owner: Arc<[T]> = Arc::from(values);
             let first = owner.as_ptr();
@@ -698,7 +697,7 @@ impl<T: Clone, const GROUP: usize> Joiner<'_, T, GROUP> {
             {
                 *entry = first.wrapping_add(group * GROUP);
             }
-            self.out.push(Fragment {
+            self.out.push(Piece {
                 owner,
                 offset: 0,
                 start,
@@ -712,25 +711,25 @@ impl<T: Clone, const GROUP: usize> Joiner<'_, T, GROUP> {
         self.run_len = 0;
     }
 
-    /// Returns the fragments and the index where the next pass starts: at
+    /// Returns the pieces and the index where the next pass starts: at
     /// the window this pass could not afford, or back at the beginning if it
     /// got through everything.
-    fn finish(mut self) -> (Vec<Fragment<T>>, usize) {
+    fn finish(mut self) -> (Vec<Piece<T>>, usize) {
         self.close_window();
         (self.out, self.unpaid.unwrap_or(0))
     }
 }
 
-impl<T, const GROUP: usize> From<Vec<T>> for FragmentedVec<T, GROUP> {
-    /// Builds a vector of one part holding `values` in a single fragment.
+impl<T, const GROUP: usize> From<Vec<T>> for PieceVec<T, GROUP> {
+    /// Builds a vector of one part holding `values` in a single piece.
     fn from(values: Vec<T>) -> Self {
         let len = values.len();
         let owner: Arc<[T]> = Arc::from(values);
         let table = owner.chunks(GROUP.max(1)).map(<[T]>::as_ptr).collect();
-        let fragments = if len == 0 {
+        let pieces = if len == 0 {
             Vec::new()
         } else {
-            vec![Fragment {
+            vec![Piece {
                 owner,
                 offset: 0,
                 start: 0,
@@ -741,7 +740,7 @@ impl<T, const GROUP: usize> From<Vec<T>> for FragmentedVec<T, GROUP> {
         let part = Part {
             start: 0,
             len,
-            fragments: Arc::new(fragments),
+            pieces: Arc::new(pieces),
             generation: 0,
             cursor: 0,
         };
@@ -749,13 +748,13 @@ impl<T, const GROUP: usize> From<Vec<T>> for FragmentedVec<T, GROUP> {
     }
 }
 
-impl<T, const GROUP: usize> FromIterator<T> for FragmentedVec<T, GROUP> {
+impl<T, const GROUP: usize> FromIterator<T> for PieceVec<T, GROUP> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         Self::from(iter.into_iter().collect::<Vec<T>>())
     }
 }
 
-impl<T, const GROUP: usize> Index<usize> for FragmentedVec<T, GROUP> {
+impl<T, const GROUP: usize> Index<usize> for PieceVec<T, GROUP> {
     type Output = T;
 
     /// Returns a reference to the element at `index`.
@@ -781,54 +780,54 @@ fn index_out_of_bounds(len: usize, index: usize) -> ! {
     panic!("index out of bounds: the len is {len} but the index is {index}")
 }
 
-impl<T: fmt::Debug, const GROUP: usize> fmt::Debug for FragmentedVec<T, GROUP> {
+impl<T: fmt::Debug, const GROUP: usize> fmt::Debug for PieceVec<T, GROUP> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
 
-impl<T: PartialEq, const GROUP: usize> PartialEq for FragmentedVec<T, GROUP> {
-    /// Compares element by element; how the vectors are fragmented does not
+impl<T: PartialEq, const GROUP: usize> PartialEq for PieceVec<T, GROUP> {
+    /// Compares element by element; how the vectors are cut into pieces does not
     /// matter.
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.iter().eq(other.iter())
     }
 }
 
-impl<T: Eq, const GROUP: usize> Eq for FragmentedVec<T, GROUP> {}
+impl<T: Eq, const GROUP: usize> Eq for PieceVec<T, GROUP> {}
 
-impl<'a, T, const GROUP: usize> IntoIterator for &'a FragmentedVec<T, GROUP> {
+impl<'a, T, const GROUP: usize> IntoIterator for &'a PieceVec<T, GROUP> {
     type Item = &'a T;
-    type IntoIter = FragmentedVecIter<'a, T>;
+    type IntoIter = PieceVecIter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-/// An iterator over the elements of a [`FragmentedVec`].
+/// An iterator over the elements of a [`PieceVec`].
 ///
-/// Walks the fragments as slices, so it reads contiguous memory wherever
+/// Walks the pieces as slices, so it reads contiguous memory wherever
 /// the vector has it.
-pub struct FragmentedVecIter<'a, T> {
+pub struct PieceVecIter<'a, T> {
     parts: std::slice::Iter<'a, Part<T>>,
-    fragments: std::slice::Iter<'a, Fragment<T>>,
+    pieces: std::slice::Iter<'a, Piece<T>>,
     values: std::slice::Iter<'a, T>,
     remaining: usize,
 }
 
-impl<T> Clone for FragmentedVecIter<'_, T> {
+impl<T> Clone for PieceVecIter<'_, T> {
     fn clone(&self) -> Self {
         Self {
             parts: self.parts.clone(),
-            fragments: self.fragments.clone(),
+            pieces: self.pieces.clone(),
             values: self.values.clone(),
             remaining: self.remaining,
         }
     }
 }
 
-impl<'a, T> Iterator for FragmentedVecIter<'a, T> {
+impl<'a, T> Iterator for PieceVecIter<'a, T> {
     type Item = &'a T;
 
     #[inline]
@@ -838,11 +837,11 @@ impl<'a, T> Iterator for FragmentedVecIter<'a, T> {
                 self.remaining -= 1;
                 return Some(value);
             }
-            if let Some(fragment) = self.fragments.next() {
-                self.values = fragment.values().iter();
+            if let Some(piece) = self.pieces.next() {
+                self.values = piece.values().iter();
                 continue;
             }
-            self.fragments = self.parts.next()?.fragments.iter();
+            self.pieces = self.parts.next()?.pieces.iter();
         }
     }
 
@@ -857,24 +856,24 @@ impl<'a, T> Iterator for FragmentedVecIter<'a, T> {
     }
 
     /// Folds slice by slice, which is what makes `for_each` and friends as
-    /// fast as walking the fragments by hand.
+    /// fast as walking the pieces by hand.
     fn fold<B, F>(self, init: B, mut f: F) -> B
     where
         F: FnMut(B, &'a T) -> B,
     {
         let mut accumulator = self.values.fold(init, &mut f);
-        for fragment in self.fragments {
-            accumulator = fragment.values().iter().fold(accumulator, &mut f);
+        for piece in self.pieces {
+            accumulator = piece.values().iter().fold(accumulator, &mut f);
         }
         for part in self.parts {
-            for fragment in part.fragments.iter() {
-                accumulator = fragment.values().iter().fold(accumulator, &mut f);
+            for piece in part.pieces.iter() {
+                accumulator = piece.values().iter().fold(accumulator, &mut f);
             }
         }
         accumulator
     }
 }
 
-impl<T> ExactSizeIterator for FragmentedVecIter<'_, T> {}
+impl<T> ExactSizeIterator for PieceVecIter<'_, T> {}
 
-impl<T> FusedIterator for FragmentedVecIter<'_, T> {}
+impl<T> FusedIterator for PieceVecIter<'_, T> {}
