@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`FragmentedVec<T, GROUP = 1>`** - a third vector type, fixed-length
+  and immutable. It is built once from all its values; the only write is
+  `with_replaced`, which returns a copy with some indexes replaced and
+  shares every other element with the original. Untouched values stay
+  contiguous in the allocation they were built in and each replaced
+  element becomes a fragment of its own, so scans read plain slices.
+  Replaced values are freed by reference counting, allocation by
+  allocation, with no arena and no compaction. Reads are one load from a
+  per-element pointer list plus a dereference; `get_unchecked` has no
+  branch. A copy costs the pointer-list copy (8 bytes per element,
+  divided by `GROUP`) plus work proportional to what is replaced. `GROUP`
+  keeps one pointer per `GROUP` elements and clones the rest of a group
+  on replacement. `slices` exposes the fragments; `with_appended` and
+  `with_replaced_part` put several vectors behind one index space,
+  sharing their fragments.
+- **`Rejoin`** and `FragmentedVec::with_replaced_and_rejoined`, which
+  joins settled neighbouring fragments back into one allocation, within
+  a per-copy budget of cloned elements.
+- `FragmentedVecIter`, an `ExactSizeIterator` + `FusedIterator` + `Clone`
+  that walks the fragments as slices.
+
 ## 2.1.0 — 2026-09-14
 
 ### Added
