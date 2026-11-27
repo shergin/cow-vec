@@ -764,14 +764,21 @@ impl<T, const GROUP: usize> Index<usize> for FragmentedVec<T, GROUP> {
     /// Panics if `index >= len()`.
     #[inline]
     fn index(&self, index: usize) -> &T {
-        match self.get(index) {
-            Some(value) => value,
-            None => panic!(
-                "index out of bounds: the len is {} but the index is {index}",
-                self.len
-            ),
+        if index >= self.len {
+            index_out_of_bounds(self.len, index);
         }
+        // SAFETY: `index` is in bounds.
+        unsafe { self.get_unchecked(index) }
     }
+}
+
+/// The failure path of `Index`, kept out of line so that the check on the
+/// read path is a compare and a jump that is never taken.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn index_out_of_bounds(len: usize, index: usize) -> ! {
+    panic!("index out of bounds: the len is {len} but the index is {index}")
 }
 
 impl<T: fmt::Debug, const GROUP: usize> fmt::Debug for FragmentedVec<T, GROUP> {
